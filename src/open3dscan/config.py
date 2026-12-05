@@ -60,6 +60,11 @@ class ScanConfig:
     auto_refine_axis: bool = True        # learn axis position / tilt / step scale from each scan
     use_texture: bool = True             # SIFT texture features: follow object motion, flip alignment
     global_refine: bool = True           # joint pose graph over all views of all passes
+    multiview_rounds: int = 3            # multi-view ICP rounds over all views (0 = off)
+    edge_erode_px: int = 3               # drop depth pixels this close to depth edges (stereo fringe)
+    mesh_method: str = "tsdf"            # tsdf (fused depth, smooth) or points (Poisson on points)
+    tsdf_voxel_mm: float = 0.4
+    smooth_iters: int = 10               # Taubin smoothing of the final mesh (0 = off)
 
     # --- texture map ---
     texture: bool = True                 # build a UV texture atlas (OBJ/GLB)

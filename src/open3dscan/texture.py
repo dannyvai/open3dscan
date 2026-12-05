@@ -357,8 +357,9 @@ def build_texture(session, mesh, view_poses, cfg, log=print, progress=lambda s: 
         # depth discontinuities (object silhouette, self-occlusion edges): a small
         # pose error there paints background / the wrong surface -> avoid
         dep = _render_depth(scene, T, K, 0.25)
-        gy, gx = np.gradient(dep)
-        edge = (np.hypot(gx, gy) > 0.004) | (dep == 0)
+        mx = cv2.dilate(dep, np.ones((3, 3), np.uint8))
+        mn = cv2.erode(np.where(dep > 0, dep, 1e3).astype(np.float32), np.ones((3, 3), np.uint8))
+        edge = (dep == 0) | ((mx - mn) > 0.01)                 # silhouette / occlusion jump
         edge = cv2.dilate(edge.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
         ey = np.clip((pv * 0.25).astype(int), 0, edge.shape[0] - 1)
         ex = np.clip((pu * 0.25).astype(int), 0, edge.shape[1] - 1)
@@ -528,10 +529,12 @@ def _seam_leveling(V, F, views, label, S, vis_rgb, gains, atlas, uv_px, fl, log,
             # samples on depth edges (silhouette / self-occlusion) see background
             # or another surface through the blur -> unreliable, skip them
             dep = _render_depth(scene, v.T_cam_obj, v.K, vis_scale)
-            gy, gx = np.gradient(dep)
-            edge = (np.hypot(gx, gy) > 0.004) | (dep == 0)
-            r_ = int(np.ceil(2 * sigma)) + 1
-            edge = cv2.dilate(edge.astype(np.uint8), np.ones((2 * r_ + 1, 2 * r_ + 1), np.uint8)) > 0
+            # only silhouettes and occlusion jumps (not steep but continuous
+            # surfaces): jump to a neighbour > 1 cm, or background
+            mx = cv2.dilate(dep, np.ones((3, 3), np.uint8))
+            mn = cv2.erode(np.where(dep > 0, dep, 1e3).astype(np.float32), np.ones((3, 3), np.uint8))
+            edge = (dep == 0) | ((mx - mn) > 0.01)
+            edge = cv2.dilate(edge.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
             iy = np.clip(np.round(uv[:, 1]).astype(int), 0, h - 1)
             ix = np.clip(np.round(uv[:, 0]).astype(int), 0, w - 1)
             ok &= ~edge[iy, ix]
@@ -555,11 +558,18 @@ def _seam_leveling(V, F, views, label, S, vis_rgb, gains, atlas, uv_px, fl, log,
             c[okk] = col[li[okk]]
             own[fk] = c
     blend = bsum / np.maximum(wsum, 1e-12)[:, None]
+    sampled = np.isfinite(own[fl]).all(-1).mean() if fl.any() else 0.0
     d = blend[F] - own
+    # corners without a sample take the mean correction of their face's other corners
+    fin = np.isfinite(d).all(-1)
+    cnt = fin.sum(1)
+    fmean = np.where(cnt[:, None] > 0, np.nansum(np.where(fin[..., None], d, 0), 1) / np.maximum(cnt, 1)[:, None], 0)
+    d = np.where(fin[..., None], d, fmean[:, None, :])
     d[~np.isfinite(d)] = 0
     d[~fl] = 0
     d = np.clip(d, -max_corr, max_corr)
-    log(f"  multiband: median low-band correction {np.median(np.abs(d[fl])):.1f} levels")
+    log(f"  multiband: {sampled * 100:.0f}% of face corners sampled, median low-band correction "
+        f"{np.median(np.abs(d[fl])):.1f} levels")
     size = atlas.shape[0]
     band = 1024
     fidx = np.nonzero(fl)[0]

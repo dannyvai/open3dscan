@@ -102,6 +102,19 @@ re-run the processing with different settings (volume, voxel size, mesh detail),
   feature-anchored ICP. Views whose constraints disagree with the solution are
   dropped (the same idea as shapekit rejecting cameras that break the turntable
   geometry). The final point cloud is fused from all the kept views.
+* **Edge cleanup**: stereo depth smears across object edges ("edge fattening"), and
+  every view puts that fringe somewhere else, which shows up as layered or doubled
+  walls. Pixels within 3 px of a depth discontinuity are dropped from every view
+  before registration and fusion. (`Edge cleanup (px)`)
+* **Multi-view ICP**: after the global pose graph, every view is refined against the
+  fused model of all its neighbouring views, from both passes, for up to 3 rounds.
+  Sequential registration aligns each view only once, against a model that already
+  contains earlier errors. On a real scan, this plus edge cleanup turned the layered
+  box ends into single clean walls.
+* **TSDF fusion**: the final surface comes from volumetric fusion of all the depth
+  frames with their refined poses (0.4 mm voxels), not from raw points. Each view's
+  noise is averaged away. The fused surface is then meshed with Poisson (watertight)
+  and lightly Taubin-smoothed. (`Mesh from`, `Mesh smoothing`)
 * **Texture map** (ported from shapekit's `texture.py`):
   * **Photo alignment**: the mesh is rendered with its consensus colours into each
     camera. ECC finds the image shift that best matches the real photo, and that

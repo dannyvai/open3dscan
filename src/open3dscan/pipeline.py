@@ -38,12 +38,27 @@ def object_mask(depth, intr, calib: TableCalibration, cfg: ScanConfig, stride=1)
             & (r < working_radius(calib, cfg)))
 
 
+def view_mask(frame: Frame, calib: TableCalibration, cfg: ScanConfig):
+    """Pixels used from a view: valid depth, inside the scan volume, and NOT
+    within a few pixels of a depth discontinuity. Stereo depth smears across
+    object edges ("edge fattening"); every view puts that fringe somewhere
+    else, which shows up as doubled / layered walls in the fused model."""
+    from scipy import ndimage
+    d = frame.depth
+    m = valid_depth_mask(d) & object_mask(d, frame.intr, calib, cfg)
+    k = int(getattr(cfg, "edge_erode_px", 3))
+    if k > 0:
+        gy, gx = np.gradient(d)
+        edge = (np.hypot(gx, gy) > 0.004) | (d <= 0)
+        m &= ~ndimage.binary_dilation(edge, iterations=k)
+    return m
+
+
 def frame_to_view(frame: Frame, calib: TableCalibration, cfg: ScanConfig):
     """Segment the object out of one frame -> point cloud in the table frame
     with colours and normals oriented towards the camera. None if empty."""
-    valid = valid_depth_mask(frame.depth)
+    m = view_mask(frame, calib, cfg)
     P = depth_to_image_points(frame.depth, frame.intr)
-    m = valid & object_mask(frame.depth, frame.intr, calib, cfg)
     if m.sum() < 200:
         return None
     pts = transform_points(calib.T, P[m].astype(np.float64))
@@ -506,3 +521,97 @@ def fuse_views(views, poses, keep, voxel):
     out = down(out, voxel)
     out, _ = out.remove_statistical_outlier(nb_neighbors=20, std_ratio=2.5)
     return out
+
+
+# ---------------------------------------------------------------------------
+# multi-view ICP: every view against all its neighbours, repeated
+# ---------------------------------------------------------------------------
+def multiview_refine(views, poses, cam_pos, voxel=0.00075, rounds=3, max_view_angle=100.0,
+                     log=print):
+    """Refines each view against the fused model of the views that look at
+    the object from a similar direction (excluding itself), several rounds.
+    Sequential registration aligns each view once, against a model that
+    already contains earlier errors; this removes the residual layering."""
+    n = len(views)
+    poses = [np.asarray(T).copy() for T in poses]
+    vd = [v.voxel_down_sample(voxel) for v in views]
+    centre = np.mean([transform_points(T, np.asarray(v.points)).mean(0) for T, v in zip(poses, vd)], axis=0)
+    first = None
+    for rnd in range(rounds):
+        dirs = []
+        for T, c in zip(poses, cam_pos):
+            d = transform_points(T, np.asarray(c)[None])[0] - centre
+            dirs.append(d / max(np.linalg.norm(d), 1e-9))
+        dirs = np.asarray(dirs)
+        moved = []
+        for i in range(n):
+            ang = np.degrees(np.arccos(np.clip(dirs @ dirs[i], -1, 1)))
+            nb = [j for j in range(n) if j != i and ang[j] < max_view_angle]
+            if len(nb) < 2:
+                continue
+            model = o3d.geometry.PointCloud()
+            for j in nb:
+                model += copy.deepcopy(vd[j]).transform(poses[j])
+            model = model.voxel_down_sample(voxel)
+            model.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=4 * voxel, max_nn=30))
+            T = poses[i]
+            for dist in (2.6 * voxel, 1.6 * voxel):
+                T = reg.registration_icp(vd[i], model, dist, T,
+                                         reg.TransformationEstimationPointToPlane(reg.TukeyLoss(k=dist)),
+                                         reg.ICPConvergenceCriteria(max_iteration=30)).transformation
+            dd, dm = pose_delta(poses[i], T)
+            if dd < 3.0 and dm < 0.004:          # never jump: this is a refinement
+                poses[i] = T
+                moved.append((dd, dm))
+        if moved:
+            md = np.median([m[0] for m in moved]), np.median([m[1] for m in moved]) * 1000
+            first = first or md
+            if md[0] < 0.05 and md[1] < 0.03:
+                break
+    if first:
+        log(f"Multi-view ICP: {n} views, {rnd + 1} round(s); first-round median correction "
+            f"{first[0]:.2f} deg / {first[1]:.2f} mm, last {md[0]:.2f} deg / {md[1]:.2f} mm")
+    return poses
+
+
+# ---------------------------------------------------------------------------
+# TSDF volumetric fusion -> Poisson -> Taubin
+# ---------------------------------------------------------------------------
+def tsdf_fuse(frames_poses, bounds, cfg, log=print):
+    """frames_poses: iterable of (frame, mask, T_model_from_depthcam).
+    Returns an oriented point cloud (with colours) sampled from the fused
+    signed-distance volume, or None if fusion failed."""
+    lo, hi = np.asarray(bounds[0]), np.asarray(bounds[1])
+    pad = 0.006
+    L = float(np.max(hi - lo) + 2 * pad)
+    vox = max(float(getattr(cfg, "tsdf_voxel_mm", 0.4)) / 1000, L / 288)
+    res = int(np.ceil(L / vox))
+    vol = o3d.pipelines.integration.UniformTSDFVolume(
+        length=L, resolution=res, sdf_trunc=max(5 * vox, 0.0015),
+        color_type=o3d.pipelines.integration.TSDFVolumeColorType.RGB8,
+        origin=(lo - pad).reshape(3, 1))
+    n = 0
+    for frame, mask, T in frames_poses:
+        d = np.where(mask, frame.depth, 0).astype(np.float32)
+        rgbd = o3d.geometry.RGBDImage.create_from_color_and_depth(
+            o3d.geometry.Image(np.ascontiguousarray(frame.color)), o3d.geometry.Image(d),
+            depth_scale=1.0, depth_trunc=3.0, convert_rgb_to_intensity=False)
+        K = frame.intr
+        vol.integrate(rgbd, o3d.camera.PinholeCameraIntrinsic(K.width, K.height, K.fx, K.fy, K.cx, K.cy),
+                      np.linalg.inv(T))
+        n += 1
+    pc = vol.extract_point_cloud()
+    if len(pc.points) < 1000:
+        return None
+    if not pc.has_normals():
+        pc.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=4 * vox, max_nn=30))
+    log(f"TSDF fusion: {n} depth frames, voxel {vox*1000:.2f} mm -> {len(pc.points):,} surface points")
+    return pc
+
+
+def smooth_mesh(mesh, iters, log=print):
+    if iters <= 0 or len(mesh.triangles) == 0:
+        return mesh
+    m = mesh.filter_smooth_taubin(number_of_iterations=int(iters))
+    m.compute_vertex_normals()
+    return m
