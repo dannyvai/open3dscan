@@ -615,3 +615,60 @@ def smooth_mesh(mesh, iters, log=print):
     m = mesh.filter_smooth_taubin(number_of_iterations=int(iters))
     m.compute_vertex_normals()
     return m
+
+
+# ---------------------------------------------------------------------------
+# single pass: close the base flat at table height
+# ---------------------------------------------------------------------------
+def add_flat_bottom(pcd, cfg, log=print, cell=0.0005):
+    """For single-pass scans the object stands on the turntable, so its base
+    is the table plane (z = 0 in the model frame). The footprint is taken
+    from the lowest band of scanned wall points (closed and hole-filled) and
+    filled with points at z = 0 (normals down), plus a short wall from the
+    table up to where the scan starts. Poisson then gives a flat base."""
+    from scipy import ndimage
+    P = np.asarray(pcd.points)
+    if len(P) < 100:
+        return pcd
+    zcut = cfg.z_min_mm / 1000
+    band = P[P[:, 2] < zcut + 0.004]
+    if len(band) < 30:
+        log("Flat bottom: no wall points near the table - skipped")
+        return pcd
+    lo = band[:, :2].min(0) - 0.01
+    hi = band[:, :2].max(0) + 0.01
+    nx, ny = np.ceil((hi - lo) / cell).astype(int) + 1
+    grid = np.zeros((ny, nx), bool)
+    ij = np.floor((band[:, :2] - lo) / cell).astype(int)
+    grid[ij[:, 1], ij[:, 0]] = True
+    r = max(2, int(round(0.0025 / cell)))
+    st = ndimage.generate_binary_structure(2, 1)
+    grid = ndimage.binary_closing(grid, structure=st, iterations=r)
+    grid = ndimage.binary_fill_holes(grid)
+    grid = ndimage.binary_opening(grid, structure=st, iterations=1)
+    if grid.sum() < 20:
+        return pcd
+    ys, xs = np.nonzero(grid)
+    base = np.c_[lo[0] + (xs + 0.5) * cell, lo[1] + (ys + 0.5) * cell, np.zeros(len(xs))]
+    # short wall from z=0 up to the first scanned height along the footprint outline
+    edge = grid & ~ndimage.binary_erosion(grid, structure=st)
+    ey, ex = np.nonzero(edge)
+    dist = ndimage.distance_transform_edt(grid)
+    gy, gx = np.gradient(dist)
+    nrm = -np.c_[gx[ey, ex], gy[ey, ex]]
+    nrm /= np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-9)
+    exy = np.c_[lo[0] + (ex + 0.5) * cell, lo[1] + (ey + 0.5) * cell]
+    zs = np.arange(cell, zcut + 0.0015, cell)
+    wall = np.concatenate([np.c_[exy, np.full(len(exy), z)] for z in zs]) if len(zs) else np.zeros((0, 3))
+    wall_n = np.tile(np.c_[nrm, np.zeros(len(nrm))], (len(zs), 1)) if len(zs) else np.zeros((0, 3))
+    cols = np.asarray(pcd.colors) if pcd.has_colors() else None
+    out = o3d.geometry.PointCloud(pcd)
+    add = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(np.vstack([base, wall])))
+    add.normals = o3d.utility.Vector3dVector(np.vstack([np.tile([0.0, 0.0, -1.0], (len(base), 1)), wall_n]))
+    if cols is not None:
+        c = np.median(cols[P[:, 2] < zcut + 0.004], axis=0) if len(band) else np.median(cols, 0)
+        add.colors = o3d.utility.Vector3dVector(np.tile(c, (len(add.points), 1)))
+    out += add
+    area = grid.sum() * cell * cell * 1e4
+    log(f"Flat bottom: base of {area:.1f} cm² closed at table height")
+    return out

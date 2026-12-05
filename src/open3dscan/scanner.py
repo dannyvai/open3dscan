@@ -17,7 +17,7 @@ from .config import CALIBRATION_FILE, ScanConfig
 from .geometry import Intrinsics, TableCalibration, refine_calibration
 from .pipeline import (PassRegistrar, align_clouds, build_mesh, clean_merged,
                        frame_to_view, fuse_views, global_refine, multiview_refine, object_mask,
-                       smooth_mesh, tsdf_fuse, view_mask)
+                       smooth_mesh, tsdf_fuse, view_mask, add_flat_bottom)
 
 
 class ScanAborted(Exception):
@@ -206,6 +206,8 @@ def reconstruct(regs, calibs, cfg: ScanConfig, cb: Callbacks, session: Session |
         session.save_meta()
     res.view_poses = [(int(g), int(i), T @ calibs[g].T) for g, i, k, T in zip(groups, ids, keep, poses) if k]
     mesh = None
+    # one pass: the base was never seen - it stands on the table, so close it flat
+    flat_bottom = len(regs) == 1 and bool(getattr(cfg, "flat_bottom", True))
     if getattr(cfg, "mesh_method", "tsdf") == "tsdf" and session is not None:
         cb.status("Fusing depth frames (TSDF)...")
         try:
@@ -216,6 +218,8 @@ def reconstruct(regs, calibs, cfg: ScanConfig, cb: Callbacks, session: Session |
                     yield fr, view_mask(fr, calibs[g], cfg), T
             pc = tsdf_fuse(gen(), (merged.get_min_bound(), merged.get_max_bound()), cfg, log=cb.log)
             if pc is not None:
+                if flat_bottom:
+                    pc = add_flat_bottom(pc, cfg, log=cb.log)
                 cb.status("Building mesh (Poisson on the fused surface)...")
                 mesh = build_mesh(pc, cfg, log=cb.log)
         except Exception as exc:
@@ -223,7 +227,8 @@ def reconstruct(regs, calibs, cfg: ScanConfig, cb: Callbacks, session: Session |
             mesh = None
     if mesh is None or len(mesh.triangles) == 0:
         cb.status("Building mesh (Poisson)...")
-        mesh = build_mesh(merged, cfg, log=cb.log)
+        mesh = build_mesh(add_flat_bottom(merged, cfg, log=cb.log) if flat_bottom else merged,
+                          cfg, log=cb.log)
     mesh = smooth_mesh(mesh, int(getattr(cfg, "smooth_iters", 10)), log=cb.log)
     res.merged, res.mesh = merged, mesh
     if getattr(cfg, "texture", True) and session is not None and len(mesh.triangles):

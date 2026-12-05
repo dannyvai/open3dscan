@@ -481,7 +481,11 @@ def build_texture(session, mesh, view_poses, cfg, log=print, progress=lambda s: 
         progress("Texture: multiband seam levelling...")
         _seam_leveling(V, F, views, label, S, vis_rgb, gains, atlas, uv_px, fl, log, scene=scene)
     uv_px[~fl] = [2, 2]
-    atlas[0:5, 0:5] = 127
+    # faces no view saw (e.g. a flat-closed base): neutral colour of the object
+    fill = np.median(atlas[6:, 6:].reshape(-1, 3)[::97], axis=0) if fl.any() else np.array([127, 127, 127])
+    if VC is not None and (~fl).any():
+        fill = np.median(VC[F[~fl]].reshape(-1, 3), axis=0)
+    atlas[0:5, 0:5] = np.clip(fill, 0, 255).astype(np.uint8)
     UV = (uv_px.reshape(-1, 2) + 0.5) / size
     UV[:, 1] = 1 - UV[:, 1]
 

@@ -117,6 +117,33 @@ def test_object_slip():
     assert med < 0.6 and p95 < 2.0
 
 
+def test_single_pass_flat_bottom():
+    world = SimWorld(seed=4)
+    cam = SimCamera(world).start()
+    tt = SimTurntable(world, speed_dps=3000)
+    T_obj0 = world.object_to_table().copy()
+    try:
+        f = cam.capture_averaged(6)
+        calib = calibrate_table(f.depth, f.intr, project(world, (0.0, 0.075, 0.0)))
+        cfg = ScanConfig(views_per_pass=24, passes=1, settle_s=0.05, avg_frames=4,
+                         output_dir=tempfile.mkdtemp(), texture_size=2048)
+        logs = []
+        cb = Callbacks(log=lambda m: (logs.append(m), print(m)))
+        res = Scanner(cam, tt, calib, cfg, cb, calib_file=Path(cfg.output_dir) / "calib.json").run()
+    finally:
+        cam.stop()
+    assert any("Flat bottom" in m for m in logs)
+    assert not any("FLIP" in m for m in logs)
+    V = np.asarray(res.mesh.vertices)
+    # base must sit flat on the table (z ~ 0), not bulge below it
+    assert V[:, 2].min() > -0.0015, V[:, 2].min()
+    med, p95, comp = surface_error(res.mesh, world, T_obj0, calib)
+    print(f"single pass: median {med:.2f} mm, 95% {p95:.2f} mm, completeness {comp*100:.1f}%, "
+          f"watertight={res.mesh.is_watertight()}")
+    assert med < 0.6 and comp > 0.9
+    assert res.textured is not None
+
+
 if __name__ == "__main__":
     test_object_slip()
     test_full_scan()

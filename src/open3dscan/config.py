@@ -44,6 +44,7 @@ class ScanConfig:
     # --- acquisition ---
     views_per_pass: int = 24             # 15 deg steps
     passes: int = 2                      # 1 = no flip, 2 = one flip, 3 = two flips
+    flat_bottom: bool = True             # single pass: close the base flat at table height
     settle_s: float = 0.4                # wait after the table stops
     avg_frames: int = 20                 # depth frames median-averaged per view (15-30)
 

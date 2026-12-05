@@ -33,7 +33,12 @@ program can use the camera at a time.
    scan volume, and a blue ring marks the working circle.
 3. **Scan**: put the object near the centre and press **Start scan**. The first pass is
    one full turn (24 views by default).
-4. **Flip**: the banner turns orange and the app beeps. Lay the object on a different
+   *No flip needed?* Choose **Passes → 1 pass (single turn, no flip)**. The base the
+   camera never sees is then closed **flat at table height**, since the object stands
+   on the turntable. You get a closed model with a flat bottom, which is right for
+   anything with a flat base, and the scan takes half the time. Set `Mesh trim` to 0
+   for a fully watertight mesh, for example for 3D printing.
+4. **Flip** (2–3 passes): the banner turns orange and the app beeps. Lay the object on a different
    side, keep it inside the circle, and press **Continue** (or Space).
 5. When it finishes, the mesh appears in the 3D view. **Export mesh** writes STL, PLY
    (with colours), OBJ or GLB in mm by default.
